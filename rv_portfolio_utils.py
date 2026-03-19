@@ -226,13 +226,23 @@ def load_or_fetch_market_data(cache_dir: Path, config: StudyConfig, refresh: boo
         twse = fetch_twse_taiex(config.data_start, config.data_end_exclusive)
         twse.to_csv(twse_path, encoding="utf-8-sig")
     else:
-        twse = pd.read_csv(twse_path, index_col="date", parse_dates=["date"])
+        twse = pd.read_csv(twse_path, index_col="date", parse_dates=["date"]).sort_index()
+        need_start = pd.Timestamp(config.data_start)
+        need_end = pd.Timestamp(config.data_end_exclusive)
+        if twse.empty or twse.index.min() > need_start or twse.index.max() < (need_end - pd.Timedelta(days=1)):
+            twse = fetch_twse_taiex(config.data_start, config.data_end_exclusive)
+            twse.to_csv(twse_path, encoding="utf-8-sig")
 
     if refresh or not vix_path.exists():
         vix = fetch_vix_history()
         vix.to_csv(vix_path, encoding="utf-8-sig")
     else:
-        vix = pd.read_csv(vix_path, index_col="date", parse_dates=["date"])
+        vix = pd.read_csv(vix_path, index_col="date", parse_dates=["date"]).sort_index()
+        need_start = pd.Timestamp(config.data_start)
+        need_end = pd.Timestamp(config.data_end_exclusive)
+        if vix.empty or vix.index.min() > need_start or vix.index.max() < (need_end - pd.Timedelta(days=1)):
+            vix = fetch_vix_history()
+            vix.to_csv(vix_path, encoding="utf-8-sig")
 
     return {"twse": twse.sort_index(), "vix": vix.sort_index()}
 
@@ -286,6 +296,29 @@ def build_feature_panel(market_data: dict[str, pd.DataFrame], config: StudyConfi
     panel["z_vix_over_rv40_w60"] = rolling_zscore(panel["vix_over_rv40_raw"], 60).shift(config.trade_lag_days)
     panel["z_vix_minus_rv40_w60"] = rolling_zscore(panel["vix_minus_rv40_raw"], 60).shift(config.trade_lag_days)
     panel["vix_minus_rv60"] = panel["vix_minus_rv60_raw"].shift(config.trade_lag_days)
+    return panel
+
+
+# --- Walk-Forward 專用：擴充候選訊號 (w40/60/80) ---
+
+WF_CANDIDATES = [
+    {"signal_col": "z_vix_minus_rv40_w40", "raw_signal_col": "vix_minus_rv40_raw", "family": "minus", "window": 40},
+    {"signal_col": "z_vix_minus_rv40_w60", "raw_signal_col": "vix_minus_rv40_raw", "family": "minus", "window": 60},
+    {"signal_col": "z_vix_minus_rv40_w80", "raw_signal_col": "vix_minus_rv40_raw", "family": "minus", "window": 80},
+    {"signal_col": "z_vix_over_rv40_w40", "raw_signal_col": "vix_over_rv40_raw", "family": "divide", "window": 40},
+    {"signal_col": "z_vix_over_rv40_w60", "raw_signal_col": "vix_over_rv40_raw", "family": "divide", "window": 60},
+    {"signal_col": "z_vix_over_rv40_w80", "raw_signal_col": "vix_over_rv40_raw", "family": "divide", "window": 80},
+]
+
+
+def build_feature_panel_wf(market_data: dict[str, pd.DataFrame], config: StudyConfig) -> pd.DataFrame:
+    """Walk-forward 用：含 z_vix_minus_rv40 / z_vix_over_rv40 的 w40/60/80 版本。"""
+    panel = build_feature_panel(market_data, config)
+    for w in (40, 60, 80):
+        if f"z_vix_minus_rv40_w{w}" not in panel.columns:
+            panel[f"z_vix_minus_rv40_w{w}"] = rolling_zscore(panel["vix_minus_rv40_raw"], w).shift(config.trade_lag_days)
+        if f"z_vix_over_rv40_w{w}" not in panel.columns:
+            panel[f"z_vix_over_rv40_w{w}"] = rolling_zscore(panel["vix_over_rv40_raw"], w).shift(config.trade_lag_days)
     return panel
 
 
@@ -570,3 +603,164 @@ def plot_strategy_dashboard(
     fig.savefig(output_path, dpi=150)
     plt.close(fig)
 
+
+# ========== Walk-Forward 專用函數 ==========
+
+def _backtest_signal_to_position(signal: pd.Series, threshold: float) -> pd.Series:
+    """signal <= threshold -> 1 (持股), else 0 (現金)。"""
+    position = (signal <= threshold).astype(float)
+    position = position.where(signal.notna(), np.nan).ffill().fillna(1.0)
+    return position
+
+
+def wf_compute_robust_score(
+    panel: pd.DataFrame,
+    meta: dict,
+    train_start: str,
+    train_end: str,
+    config: StudyConfig,
+    costs: CostConfig,
+    lambda_instability: float = 0.1,
+    lambda_turnover: float = 0.01,
+    lambda_sharpness: float = 0.05,
+) -> dict:
+    """
+    在 training window 內計算候選的 RobustScore。
+    RobustScore = sharpe - λ1*instability - λ2*turnover - λ3*sharpness
+    """
+    mask = (panel.index >= pd.Timestamp(train_start)) & (panel.index <= pd.Timestamp(train_end))
+    seg = panel.loc[mask]
+    if seg.empty or seg[meta["signal_col"]].dropna().empty:
+        return {"robust_score": np.nan, "sharpe": np.nan, "instability": np.nan, "turnover": np.nan, "sharpness": np.nan}
+
+    scan_df, backtests = run_threshold_scan(panel, meta["signal_col"], train_start, train_end, config, costs)
+    if scan_df.empty:
+        return {"robust_score": np.nan, "sharpe": np.nan, "instability": np.nan, "turnover": np.nan, "sharpness": np.nan}
+
+    best_row = scan_df.loc[scan_df["sharpe"].idxmax()]
+    best_threshold = float(best_row["threshold_value"])
+    bt = backtests[best_threshold]
+    metrics = compute_segment_metrics(bt, train_start, train_end, config)
+
+    sharpe_val = metrics["sharpe"]
+    if pd.isna(sharpe_val):
+        return {"robust_score": np.nan, "sharpe": np.nan, "instability": np.nan, "turnover": np.nan, "sharpness": np.nan}
+
+    # 跨子視窗不穩定：切成 3 段，每段 sharpe 的 std
+    n = len(seg)
+    if n < 60:
+        instability = 0.0
+    else:
+        thirds = [seg.iloc[: n // 3], seg.iloc[n // 3 : 2 * n // 3], seg.iloc[2 * n // 3 :]]
+        sharpes = []
+        for sub in thirds:
+            if len(sub) < 20:
+                continue
+            s, e = sub.index.min().strftime("%Y-%m-%d"), sub.index.max().strftime("%Y-%m-%d")
+            bt_sub, _ = backtest_threshold_strategy(panel, meta["signal_col"], best_threshold, config, costs)
+            m = compute_segment_metrics(bt_sub, s, e, config)
+            if not pd.isna(m["sharpe"]):
+                sharpes.append(m["sharpe"])
+        instability = float(np.std(sharpes)) if len(sharpes) >= 2 else 0.0
+
+    # turnover: switches per year
+    years = n / config.annual_trading_days
+    turnover = float(metrics["switches"] / years) if years > 0 else 0.0
+
+    # 敏感度尖銳度：plateau 越寬越好
+    plateau_n = int((scan_df["sharpe"] >= sharpe_val * 0.95).sum()) if pd.notna(sharpe_val) else 1
+    sharpness = 1.0 / max(plateau_n, 1)
+
+    robust_score = sharpe_val - lambda_instability * instability - lambda_turnover * turnover - lambda_sharpness * sharpness
+    return {
+        "robust_score": robust_score,
+        "sharpe": sharpe_val,
+        "instability": instability,
+        "turnover": turnover,
+        "sharpness": sharpness,
+        "best_threshold": best_threshold,
+        "best_quantile": float(best_row["threshold_quantile"]),
+        "plateau_n": plateau_n,
+    }
+
+
+def wf_select_plateau_candidates(
+    panel: pd.DataFrame,
+    candidates: list[dict],
+    train_start: str,
+    train_end: str,
+    config: StudyConfig,
+    costs: CostConfig,
+    robust_pct: float = 0.9,
+) -> list[dict]:
+    """
+    選出穩健候選集合：RobustScore >= 最佳值 * robust_pct。
+    """
+    scores: list[dict] = []
+    for meta in candidates:
+        r = wf_compute_robust_score(panel, meta, train_start, train_end, config, costs)
+        r["meta"] = meta
+        scores.append(r)
+
+    df = pd.DataFrame(scores)
+    df = df.dropna(subset=["robust_score"])
+    if df.empty:
+        return []
+
+    best_rs = df["robust_score"].max()
+    threshold_rs = best_rs * robust_pct
+    selected = df[df["robust_score"] >= threshold_rs].copy()
+
+    out: list[dict] = []
+    for _, row in selected.iterrows():
+        out.append({**row["meta"], "best_threshold": row["best_threshold"], "best_quantile": row["best_quantile"]})
+    return out
+
+
+def wf_fuse_signals(
+    panel: pd.DataFrame,
+    selected: list[dict],
+    idx: pd.DatetimeIndex,
+) -> pd.Series:
+    """
+    家族內等權平均，再家族間 0.5/0.5 平均。
+    若只有一個 family 有候選，則只用該 family。
+    """
+    minus_signals: list[pd.Series] = []
+    divide_signals: list[pd.Series] = []
+
+    for s in selected:
+        meta = s if isinstance(s, dict) and "signal_col" in s else s
+        col = meta.get("signal_col")
+        if col is None or col not in panel.columns:
+            continue
+        raw_sig = panel[col].reindex(idx)
+        if meta.get("family") == "minus":
+            minus_signals.append(raw_sig)
+        else:
+            divide_signals.append(raw_sig)
+
+    parts: list[pd.Series] = []
+    if minus_signals:
+        s_minus = pd.concat(minus_signals, axis=1).mean(axis=1)
+        parts.append(s_minus)
+    if divide_signals:
+        s_divide = pd.concat(divide_signals, axis=1).mean(axis=1)
+        parts.append(s_divide)
+
+    if not parts:
+        return pd.Series(np.nan, index=idx)
+    if len(parts) == 1:
+        return parts[0].reindex(idx)
+    return (0.5 * parts[0] + 0.5 * parts[1]).reindex(idx)
+
+
+def wf_smooth_signal(s: pd.Series, w: tuple[float, float, float] = (0.5, 0.3, 0.2)) -> pd.Series:
+    """S_smooth(t) = w0*S(t) + w1*S(t-1) + w2*S(t-2)，僅用當下與過去，無 look-ahead。"""
+    out = w[0] * s + w[1] * s.shift(1) + w[2] * s.shift(2)
+    return out
+
+
+def wf_signal_to_position(smooth_signal: pd.Series, threshold: float) -> pd.Series:
+    """平滑後的訊號：<= threshold -> 1 (持股), else 0。"""
+    return _backtest_signal_to_position(smooth_signal, threshold)
