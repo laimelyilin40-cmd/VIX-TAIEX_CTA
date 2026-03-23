@@ -27,7 +27,7 @@ VIX_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.c
 class StudyConfig:
     warmup_start: str = "2020-01-01"
     backtest_start: str = "2022-01-01"
-    backtest_end: str = "2026-03-16"
+    backtest_end: str = "2026-03-23"
     threshold_quantiles: tuple[float, ...] = tuple(np.round(np.arange(0.01, 1.00, 0.01), 2))
     trade_lag_days: int = 1
     annual_trading_days: int = 252
